@@ -200,29 +200,30 @@ namespace SDK
 	}
 
 	// TraceShape function signature:
-	// void __fastcall TraceShape(void* pWorld, Ray_t* ray, Vector3* start, Vector3* end, TraceFilter_t* filter, GameTrace_t* trace)
+	// bool __fastcall TraceShape(void* pWorld, Ray_t* ray, Vector3* start, Vector3* end, TraceFilter_t* filter, GameTrace_t* trace)
 	auto Pointers::TraceShape( void* thisptr , const Ray_t* ray , const Vector3& start , const Vector3& end , CTraceFilter* filter , GameTrace_t* trace ) -> void
 	{
 		if ( !thisptr || !g_pTraceShape )
 			return;
 
-		using TraceShapeFn = void( __fastcall* )( void*, const Ray_t*, const Vector3*, const Vector3*, CTraceFilter*, GameTrace_t* );
-		reinterpret_cast<TraceShapeFn>( g_pTraceShape )( thisptr, ray, &start, &end, filter, trace );
+		using TraceShapeFn = bool( __fastcall* )( void*, void*, const Vector3&, const Vector3&, void*, void* );
+		reinterpret_cast<TraceShapeFn>( g_pTraceShape )( thisptr, const_cast<Ray_t*>( ray ), start, end, filter, trace );
 	}
 }
 
 // CGameTraceManager::TraceShape implementation
-void CGameTraceManager::TraceShape( Ray_t* ray , const Vector3& start , const Vector3& end , TraceFilter_t* filter , GameTrace_t* trace )
+bool CGameTraceManager::TraceShape( Ray_t* ray , const Vector3& start , const Vector3& end , TraceFilter_t* filter , GameTrace_t* trace )
 {
 	if ( !SDK::Pointers::g_pTraceShape )
-		return;
+		return false;
 
 	// The GameTraceManager pointer stores CVPhys2World* at offset 0x00
 	void* pWorld = *reinterpret_cast<void**>( this );
 	if ( !pWorld )
-		return;
+		return false;
 
-	SDK::Pointers::TraceShape( pWorld, ray, start, end, filter, trace );
+	using TraceShapeFn = bool( __fastcall* )( void*, void*, const Vector3&, const Vector3&, void*, void* );
+	return reinterpret_cast<TraceShapeFn>( SDK::Pointers::g_pTraceShape )( pWorld, ray, start, end, filter, trace );
 }
 
 

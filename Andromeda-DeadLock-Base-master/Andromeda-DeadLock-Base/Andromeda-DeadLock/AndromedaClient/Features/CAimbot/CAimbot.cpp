@@ -294,11 +294,32 @@ auto CAimbot::IsVisible( const Vector3& vStart, C_BaseEntity* pLocalPawn, C_Cita
 	TraceFilter_t filter( TRACE_MASK_VISIBLE, 4 );
 
 	// Perform trace
-	pTraceManager->TraceShape( &ray, vStart, vEnd, &filter, &trace );
+	bool bTraceResult = pTraceManager->TraceShape( &ray, vStart, vEnd, &filter, &trace );
 
-	// Read results
+	// Read results - try to find fraction if at wrong offset
 	float fraction = trace.GetFraction();
 	C_BaseEntity* hitEntity = trace.GetHitEntity();
+
+	// Debug: log first few traces to find correct offsets
+	static int s_nTraceCount = 0;
+	if ( s_nTraceCount < 5 )
+	{
+		s_nTraceCount++;
+		DEV_LOG( "\n[VIS DEBUG #%d] TraceResult=%d\n", s_nTraceCount, bTraceResult );
+		DEV_LOG( "[VIS DEBUG] Start: (%.1f, %.1f, %.1f)\n", vStart.m_x, vStart.m_y, vStart.m_z );
+		DEV_LOG( "[VIS DEBUG] End: (%.1f, %.1f, %.1f)\n", vEnd.m_x, vEnd.m_y, vEnd.m_z );
+		DEV_LOG( "[VIS DEBUG] Fraction@0xAC: %.6f\n", fraction );
+		DEV_LOG( "[VIS DEBUG] HitEntity@0x08: %p\n", hitEntity );
+		
+		// Scan for fraction
+		int foundOffset = -1;
+		float foundFrac = trace.ScanForFraction( &foundOffset );
+		DEV_LOG( "[VIS DEBUG] ScanForFraction: %.6f at offset 0x%X\n", foundFrac, foundOffset );
+		
+		// Dump trace memory
+		DEV_LOG( "[VIS DEBUG] GameTrace_t dump:\n" );
+		trace.DumpHex( 0xB8 );
+	}
 
 	// Store for debug visualization
 	m_vTraceStart = vStart;
