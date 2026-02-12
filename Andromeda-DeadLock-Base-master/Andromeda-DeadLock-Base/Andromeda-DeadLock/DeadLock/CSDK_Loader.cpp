@@ -4,7 +4,6 @@
 #include <DeadLock/SDK/CSchemaOffset.hpp>
 #include <DeadLock/SDK/SDL3/SDL3_Functions.hpp>
 #include <DeadLock/SDK/Interface/CShemaSystemSDK.hpp>
-#include <DeadLock/SDK/CGameTraceOffsetScanner.hpp>
 #include <cstdio>
 
 #include <Common/Helpers/ModuleLoaderHelper.hpp>

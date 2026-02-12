@@ -9,7 +9,6 @@
 #include <DeadLock/SDK/Interface/CInputSystem.hpp>
 #include <DeadLock/SDK/Interface/CSoundOpSystem.hpp>
 #include <DeadLock/SDK/Interface/CGameTraceManager.hpp>
-#include <DeadLock/SDK/CGameTraceOffsetScanner.hpp>
 
 #define INCLUDE_DEADLOCK_SEARCH_FUNCTION(Interface,FuncName)\
 if ( !##Interface##_Search::##FuncName##Fn.Search() )\
@@ -26,9 +25,6 @@ namespace SDK
 
 	CUserCmd** Pointers::g_ppCUserCmd = nullptr;
 	void* Pointers::g_pTraceShape = nullptr;
-
-	// Second function address from pattern (E8 at offset+17)
-	static void* s_pTraceShapeFunc2 = nullptr;
 
 	auto Interfaces::SchemaSystem() -> CSchemaSystem*
 	{
@@ -137,49 +133,41 @@ namespace SDK
 	{
 		if ( !g_pGameTraceManager )
 		{
-			// Pattern: 48 8B 0D ?? ?? ?? ?? 4C 8D 44 24 ?? E8 ?? ?? ?? ?? E8
-			// +0:  mov rcx, [rip+X]   — loads CGameTraceManager* into rcx (this)
-			// +7:  lea r8, [rsp+X]    — loads stack local into r8 (3rd param)
-			// +12: E8 call func1      — first direct call
-			// +17: E8 call func2      — second direct call
-			auto ppGameTraceManager = reinterpret_cast<uintptr_t>( FindPattern( CLIENT_DLL , XorStr( "48 8B 0D ? ? ? ? 4C 8D 44 24 ? E8 ? ? ? ? E8" ) ) );
+			// Pattern for GameTraceManager pointer
+			// 48 8B 0D ?? ?? ?? ?? 48 8D 45 ?? 48 89 44 24 ?? 4C 8D 44 24 ?? 4C 8B CF
+			auto ppGameTraceManager = reinterpret_cast<uintptr_t>( FindPattern( CLIENT_DLL , XorStr( "48 8B 0D ? ? ? ? 48 8D 45 ? 48 89 44 24 ? 4C 8D 44 24 ? 4C 8B CF" ) ) );
 
 			if ( ppGameTraceManager )
 			{
 				g_pGameTraceManager = *GetPtrAddress<CGameTraceManager**>( ppGameTraceManager );
-
-				// Extract both call addresses
-				void* pFunc1 = GetCallAddress( static_cast<intptr_t>( ppGameTraceManager + 12 ) );
-				void* pFunc2 = GetCallAddress( static_cast<intptr_t>( ppGameTraceManager + 17 ) );
-				Pointers::g_pTraceShape = pFunc1;
-
-				DEV_LOG( "GameTraceManager found via Pattern 1!\n" );
-				DEV_LOG( "  pGameTraceManager: %p\n", g_pGameTraceManager );
-				DEV_LOG( "  Func1 (E8 at +12): %p\n", pFunc1 );
-				DEV_LOG( "  Func2 (E8 at +17): %p\n", pFunc2 );
-
-				// Store func2 for variant testing
-				s_pTraceShapeFunc2 = pFunc2;
-
-				// Dump raw memory at the object address to understand its layout
-				auto* pRaw = reinterpret_cast<std::uintptr_t*>( g_pGameTraceManager );
-				for ( int i = 0; i < 8; i++ )
-				{
-					DEV_LOG( "  [obj+0x%02X] = %p\n", i * 8, reinterpret_cast<void*>( pRaw[i] ) );
-				}
+				DEV_LOG( "[+] GameTraceManager found: %p\n", g_pGameTraceManager );
 			}
 			else
 			{
-				auto ppGameTraceManager2 = reinterpret_cast<uintptr_t>( FindPattern( CLIENT_DLL , XorStr( "48 8B 0D ? ? ? ? 48 85 C9 74 38" ) ) );
-				if ( ppGameTraceManager2 )
+				// Fallback pattern
+				ppGameTraceManager = reinterpret_cast<uintptr_t>( FindPattern( CLIENT_DLL , XorStr( "48 8B 0D ? ? ? ? 4C 8D 44 24 ? E8 ? ? ? ? E8" ) ) );
+				if ( ppGameTraceManager )
 				{
-					g_pGameTraceManager = *GetPtrAddress<CGameTraceManager**>( ppGameTraceManager2 );
-					DEV_LOG( "GameTraceManager found via Pattern 2!\n" );
+					g_pGameTraceManager = *GetPtrAddress<CGameTraceManager**>( ppGameTraceManager );
+					DEV_LOG( "[+] GameTraceManager found (fallback): %p\n", g_pGameTraceManager );
 				}
 				else
 				{
-					DEV_LOG( "[error] Failed to find GameTraceManager pattern (both tried)\n" );
+					DEV_LOG( "[error] Failed to find GameTraceManager pattern\n" );
 				}
+			}
+
+			// Find TraceShape function directly
+			// Pattern: 48 89 5C 24 ?? 48 89 4C 24 ?? 55 56 41 55
+			auto pTraceShape = FindPattern( CLIENT_DLL , XorStr( "48 89 5C 24 ? 48 89 4C 24 ? 55 56 41 55" ) );
+			if ( pTraceShape )
+			{
+				Pointers::g_pTraceShape = pTraceShape;
+				DEV_LOG( "[+] TraceShape function found: %p\n", pTraceShape );
+			}
+			else
+			{
+				DEV_LOG( "[error] Failed to find TraceShape pattern\n" );
 			}
 		}
 
@@ -211,242 +199,30 @@ namespace SDK
 		return g_ppCUserCmd;
 	}
 
-	// TraceShape — standard Source 2 calling convention: fn(this, ray, start, end, filter, trace)
-	// Pattern gives us two functions: Func1 (E8 at +12) and Func2 (E8 at +17).
-	// From the disasm: Func1 may be a helper/setup, Func2 is likely the actual TraceShape.
-	// We try both with proper this-call, prefer the one that writes data.
+	// TraceShape function signature:
+	// void __fastcall TraceShape(void* pWorld, Ray_t* ray, Vector3* start, Vector3* end, TraceFilter_t* filter, GameTrace_t* trace)
 	auto Pointers::TraceShape( void* thisptr , const Ray_t* ray , const Vector3& start , const Vector3& end , CTraceFilter* filter , GameTrace_t* trace ) -> void
 	{
 		if ( !thisptr || !g_pTraceShape )
 			return;
 
 		using TraceShapeFn = void( __fastcall* )( void*, const Ray_t*, const Vector3*, const Vector3*, CTraceFilter*, GameTrace_t* );
-
-		static void* s_pChosenFunc = nullptr;
-		static bool s_bFailed = false;
-		static int s_nInitAttempts = 0;
-
-		if ( s_bFailed )
-			return;
-
-		if ( s_pChosenFunc )
-		{
-			// Normal path — direct call
-			reinterpret_cast<TraceShapeFn>( s_pChosenFunc )( thisptr, ray, &start, &end, filter, trace );
-			return;
-		}
-
-		// Init: try both functions with standard this-call convention.
-		// Prefer Func2 first (more likely to be the actual TraceShape based on pattern analysis:
-		//   mov rcx, [g_ptr]; lea r8, [rsp+xx]; call Func1; call Func2
-		//   Func1 may consume/transform rcx, Func2 does the real work).
-		// If neither produces data after a few attempts, accept the first non-crashing one.
-		s_nInitAttempts++;
-
-		DEV_LOG( "[TraceShape] Init attempt %d: Func1=%p, Func2=%p, this=%p\n", s_nInitAttempts, g_pTraceShape, s_pTraceShapeFunc2, thisptr );
-
-		void* funcsToTry[] = { s_pTraceShapeFunc2, g_pTraceShape };
-		const char* funcNames[] = { "Func2", "Func1" };
-		int funcCount = s_pTraceShapeFunc2 ? 2 : 1;
-
-		// If only Func1 available, adjust array
-		if ( !s_pTraceShapeFunc2 )
-		{
-			funcsToTry[0] = g_pTraceShape;
-			funcNames[0] = "Func1";
-		}
-
-		void* pFallback = nullptr; // First non-crashing func (even if no data)
-
-		for ( int i = 0; i < funcCount; i++ )
-		{
-			if ( !funcsToTry[i] )
-				continue;
-
-			GameTrace_t testTrace;
-			testTrace.Clear();
-
-			bool bCallOk = false;
-			__try
-			{
-				reinterpret_cast<TraceShapeFn>( funcsToTry[i] )( thisptr, ray, &start, &end, filter, &testTrace );
-				bCallOk = true;
-			}
-			__except( EXCEPTION_EXECUTE_HANDLER )
-			{
-				DEV_LOG( "[TraceShape] %s (%p) -> EXCEPTION\n", funcNames[i], funcsToTry[i] );
-			}
-
-			if ( !bCallOk )
-				continue;
-
-			bool hasData = testTrace.HasData();
-			float frac = testTrace.GetFraction();
-
-			DEV_LOG( "[TraceShape] %s (%p) -> OK, HasData=%s, Fraction=%.6f\n",
-				funcNames[i], funcsToTry[i], hasData ? "YES" : "NO", frac );
-
-			if ( !pFallback )
-				pFallback = funcsToTry[i];
-
-			if ( hasData )
-			{
-				// This function produced real data — use it
-				s_pChosenFunc = funcsToTry[i];
-				DEV_LOG( "[TraceShape] Selected %s (%p) — produced data\n", funcNames[i], funcsToTry[i] );
-				testTrace.DumpHex( 0x60 );
-				memcpy( trace->m_Data, testTrace.m_Data, sizeof( trace->m_Data ) );
-				return;
-			}
-		}
-
-		// No function produced data yet. After enough attempts, use fallback.
-		// (First calls may trace through empty space legitimately.)
-		if ( s_nInitAttempts >= 5 && pFallback )
-		{
-			s_pChosenFunc = pFallback;
-			DEV_LOG( "[TraceShape] No data after %d attempts, using fallback %p\n", s_nInitAttempts, pFallback );
-			// Call it for real this time
-			reinterpret_cast<TraceShapeFn>( s_pChosenFunc )( thisptr, ray, &start, &end, filter, trace );
-			return;
-		}
-
-		if ( s_nInitAttempts >= 10 )
-		{
-			DEV_LOG( "[TraceShape] All functions failed after %d attempts, disabling trace\n", s_nInitAttempts );
-			s_bFailed = true;
-		}
+		reinterpret_cast<TraceShapeFn>( g_pTraceShape )( thisptr, ray, &start, &end, filter, trace );
 	}
 }
 
-// CGameTraceManager methods (Outside SDK namespace)
-void CGameTraceManager::TraceShape( const Ray_t* ray , const Vector3& start , const Vector3& end , CTraceFilter* filter , GameTrace_t* trace )
+// CGameTraceManager::TraceShape implementation
+void CGameTraceManager::TraceShape( Ray_t* ray , const Vector3& start , const Vector3& end , TraceFilter_t* filter , GameTrace_t* trace )
 {
-	// g_pGameTraceManager is a wrapper struct. [this+0x00] is a pointer to the
-	// actual physics world / trace interface that the trace functions expect as 'this'.
-	void* pWorld = *reinterpret_cast<void**>( this );
-	if ( !pWorld || reinterpret_cast<std::uintptr_t>( pWorld ) < 0x10000 )
-	{
-		// Fallback: try with the wrapper itself (in case layout is different)
-		SDK::Pointers::TraceShape( this , ray , start , end , filter , trace );
+	if ( !SDK::Pointers::g_pTraceShape )
 		return;
-	}
 
-	SDK::Pointers::TraceShape( pWorld , ray , start , end , filter , trace );
+	// The GameTraceManager pointer stores CVPhys2World* at offset 0x00
+	void* pWorld = *reinterpret_cast<void**>( this );
+	if ( !pWorld )
+		return;
+
+	SDK::Pointers::TraceShape( pWorld, ray, start, end, filter, trace );
 }
 
-// ===== CGameTraceOffsetScanner Implementation =====
 
-#include <cstring>
-#include <cmath>
-
-// Static members
-bool CGameTraceOffsetScanner::s_bScanned = false;
-int CGameTraceOffsetScanner::s_offsetFraction = 0x3C;
-int CGameTraceOffsetScanner::s_offsetEndPos = 0x30;
-int CGameTraceOffsetScanner::s_offsetNormal = 0x40;
-
-void CGameTraceOffsetScanner::DumpMemory(const void* ptr, size_t size, const char* label)
-{
-	DEV_LOG("[OffsetScanner] %s - Dumping %zu bytes from 0x%p:\n", label, size, ptr);
-	
-	const uint8_t* data = static_cast<const uint8_t*>(ptr);
-	for (size_t i = 0; i < size; i += 16)
-	{
-		DEV_LOG("  [0x%04X] ", i);
-		
-		for (size_t j = 0; j < 16 && (i + j) < size; j++)
-		{
-			DEV_LOG("%02X ", data[i + j]);
-		}
-		
-		DEV_LOG("\n");
-	}
-}
-
-int CGameTraceOffsetScanner::FindFloatOffset(const uint8_t* data, size_t size, float value, int startOffset)
-{
-	for (size_t i = startOffset; i < size - sizeof(float); i++)
-	{
-		float* pFloat = (float*)(data + i);
-		if (std::abs(*pFloat - value) < 0.001f)
-		{
-			return static_cast<int>(i);
-		}
-	}
-	return -1;
-}
-
-int CGameTraceOffsetScanner::FindVector3Offset(const uint8_t* data, size_t size, const Vector3& vec, int startOffset)
-{
-	for (size_t i = startOffset; i < size - sizeof(Vector3); i++)
-	{
-		Vector3* pVec = (Vector3*)(data + i);
-		float dist = pVec->Distance(vec);
-		if (dist < 0.1f)
-		{
-			return static_cast<int>(i);
-		}
-	}
-	return -1;
-}
-
-bool CGameTraceOffsetScanner::ScanOffsets()
-{
-	DEV_LOG("\n[OffsetScanner] Starting GameTrace_t offset scan...\n");
-	
-	auto* pTraceManager = SDK::Interfaces::GameTraceManager();
-	if (!pTraceManager)
-	{
-		DEV_LOG("[OffsetScanner] ERROR: GameTraceManager is null!\n");
-		return false;
-	}
-	
-	Vector3 vStart(0.0f, 0.0f, 1000.0f);
-	Vector3 vEnd(0.0f, 0.0f, -1000.0f);
-	
-	// Use point ray for scanning
-	Ray_t ray;
-	ray.Init( vStart, vEnd );
-	
-	GameTrace_t trace;
-	trace.Clear();
-	
-	uint64_t uMask = 0x1C1003; // MASK_PLAYER_VISIBLE
-	CTraceFilter filter( uMask, nullptr );
-	
-	DEV_LOG("[OffsetScanner] Calling TraceShape (vtable)...\n");
-	DEV_LOG("[OffsetScanner] Start: (%.1f, %.1f, %.1f)\n", vStart.m_x, vStart.m_y, vStart.m_z);
-	DEV_LOG("[OffsetScanner] End: (%.1f, %.1f, %.1f)\n", vEnd.m_x, vEnd.m_y, vEnd.m_z);
-	
-	pTraceManager->TraceShape( &ray, vStart, vEnd, &filter, &trace );
-	
-	DEV_LOG("[OffsetScanner] TraceShape returned.\n");
-	
-	DumpMemory( trace.m_Data, 256, "GameTrace_t" );
-	
-	// Read results using new accessors
-	float fraction = trace.GetFraction();
-	Vector3 endPos = trace.GetEndPos();
-	C_BaseEntity* hitEnt = trace.GetHitEntity();
-	
-	DEV_LOG("[OffsetScanner] Fraction (0x50): %.6f\n", fraction);
-	DEV_LOG("[OffsetScanner] EndPos (0x44): (%.1f, %.1f, %.1f)\n", endPos.m_x, endPos.m_y, endPos.m_z);
-	DEV_LOG("[OffsetScanner] HitEntity (0x10): %p\n", hitEnt);
-	
-	// Scan for fraction candidates in case our offsets are wrong
-	DEV_LOG("\n[OffsetScanner] Scanning for fraction candidates...\n");
-	for (int offset = 0x18; offset < 0x100; offset += 4)
-	{
-		float* pFloat = reinterpret_cast<float*>(trace.m_Data + offset);
-		if (*pFloat >= 0.0f && *pFloat <= 1.0f && *pFloat != 0.0f)
-		{
-			DEV_LOG("[OffsetScanner] Candidate fraction at 0x%02X = %.6f\n", offset, *pFloat);
-		}
-	}
-	
-	DEV_LOG("\n[OffsetScanner] Scan complete.\n");
-	
-	s_bScanned = true;
-	return true;
-}

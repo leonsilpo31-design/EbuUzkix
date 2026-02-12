@@ -21,9 +21,6 @@
 
 static CAimbot g_CAimbot{};
 
-// Trace mask for visibility checks (Source 2)
-constexpr uint64_t MASK_VISIBLE = 0x1C1003;
-
 auto CAimbot::OnCreateMove( CCitadelInput* pCitadelInput , CUserCmd* pUserCmd ) -> void
 {
 	m_pCurrentTarget = nullptr;
@@ -268,7 +265,7 @@ auto CAimbot::IsVisible( const Vector3& vStart, C_BaseEntity* pLocalPawn, C_Cita
 	if ( !pTargetPawn )
 		return false;
 
-	// Validate positions — zero/near-zero positions produce invalid traces
+	// Validate positions
 	if ( vStart.IsZero() || vEnd.IsZero() )
 		return false;
 
@@ -286,16 +283,15 @@ auto CAimbot::IsVisible( const Vector3& vStart, C_BaseEntity* pLocalPawn, C_Cita
 		return true;
 	}
 
-	// Setup point ray (line trace, no hull)
+	// Setup ray (simple point ray)
 	Ray_t ray;
-	ray.Init( vStart, vEnd );
 
 	// Setup trace result
 	GameTrace_t trace;
 	trace.Clear();
 
-	// Setup filter: skip local player, use visibility mask
-	CTraceFilter filter( MASK_VISIBLE, reinterpret_cast<C_BaseEntity*>( pLocalPawn ) );
+	// Setup filter: mask 0x1C3003 (visibility), layer 4
+	TraceFilter_t filter( TRACE_MASK_VISIBLE, 4 );
 
 	// Perform trace
 	pTraceManager->TraceShape( &ray, vStart, vEnd, &filter, &trace );
@@ -303,23 +299,6 @@ auto CAimbot::IsVisible( const Vector3& vStart, C_BaseEntity* pLocalPawn, C_Cita
 	// Read results
 	float fraction = trace.GetFraction();
 	C_BaseEntity* hitEntity = trace.GetHitEntity();
-	bool hasData = trace.HasData();
-
-	// Debug: log first trace result
-	static bool s_bFirstDump = true;
-	if ( s_bFirstDump )
-	{
-		s_bFirstDump = false;
-
-		DEV_LOG( "\n[TraceDebug] === FIRST TRACE RESULT ===\n" );
-		DEV_LOG( "[TraceDebug] Start: (%.1f, %.1f, %.1f)\n", vStart.m_x, vStart.m_y, vStart.m_z );
-		DEV_LOG( "[TraceDebug] End: (%.1f, %.1f, %.1f)\n", vEnd.m_x, vEnd.m_y, vEnd.m_z );
-		DEV_LOG( "[TraceDebug] Fraction@0x3C: %.6f\n", fraction );
-		DEV_LOG( "[TraceDebug] HitEntity@0x10: %p\n", hitEntity );
-		DEV_LOG( "[TraceDebug] HasData: %s\n", hasData ? "YES" : "NO" );
-		trace.DumpHex( 0x80 );
-		DEV_LOG( "[TraceDebug] === END ===\n\n" );
-	}
 
 	// Store for debug visualization
 	m_vTraceStart = vStart;
@@ -328,23 +307,16 @@ auto CAimbot::IsVisible( const Vector3& vStart, C_BaseEntity* pLocalPawn, C_Cita
 	m_pFwdHitEntity = hitEntity;
 	m_flLastFraction = fraction;
 
-	// If trace produced no data at all, assume visible (trace system not working yet)
-	if ( !hasData )
-	{
-		m_bVisibleResult = true;
-		return true;
-	}
-
 	// Visibility logic:
-	// 1. If fraction >= 0.97 — ray reached the target without hitting anything solid
-	// 2. If hit entity is the target pawn — we can see them
+	// 1. If hit entity is the target pawn — we can see them
+	// 2. If fraction > 0.97 — ray reached the target without hitting anything solid
 	bool bVisible = false;
 
-	if ( fraction >= 0.97f )
+	if ( hitEntity != nullptr && hitEntity == reinterpret_cast<C_BaseEntity*>( pTargetPawn ) )
 	{
 		bVisible = true;
 	}
-	else if ( hitEntity != nullptr && hitEntity == reinterpret_cast<C_BaseEntity*>( pTargetPawn ) )
+	else if ( fraction > 0.97f )
 	{
 		bVisible = true;
 	}
