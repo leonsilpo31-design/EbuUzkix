@@ -133,23 +133,37 @@ namespace SDK
 	{
 		if ( !g_pGameTraceManager )
 		{
-			// Pattern for GameTraceManager pointer
-			// 48 8B 0D ?? ?? ?? ?? 48 8D 45 ?? 48 89 44 24 ?? 4C 8D 44 24 ?? 4C 8B CF
-			auto ppGameTraceManager = reinterpret_cast<uintptr_t>( FindPattern( CLIENT_DLL , XorStr( "48 8B 0D ? ? ? ? 48 8D 45 ? 48 89 44 24 ? 4C 8D 44 24 ? 4C 8B CF" ) ) );
+			// Pattern for GameTraceManager pointer with E8 call to TraceShape
+			// 48 8B 0D ?? ?? ?? ?? 4C 8D 44 24 ?? E8 ?? ?? ?? ?? E8
+			// +0:  mov rcx, [rip+X] - GameTraceManager pointer
+			// +11: E8 call - first call (TraceShape)
+			auto ppGameTraceManager = reinterpret_cast<uintptr_t>( FindPattern( CLIENT_DLL , XorStr( "48 8B 0D ? ? ? ? 4C 8D 44 24 ? E8 ? ? ? ? E8" ) ) );
 
 			if ( ppGameTraceManager )
 			{
 				g_pGameTraceManager = *GetPtrAddress<CGameTraceManager**>( ppGameTraceManager );
 				DEV_LOG( "[+] GameTraceManager found: %p\n", g_pGameTraceManager );
+
+				// Extract TraceShape from E8 call at offset +11
+				void* pTraceShape = GetCallAddress( static_cast<intptr_t>( ppGameTraceManager + 11 ) );
+				if ( pTraceShape )
+				{
+					Pointers::g_pTraceShape = pTraceShape;
+					DEV_LOG( "[+] TraceShape extracted from E8 call: %p\n", pTraceShape );
+				}
+				else
+				{
+					DEV_LOG( "[error] Failed to extract TraceShape from pattern\n" );
+				}
 			}
 			else
 			{
-				// Fallback pattern
-				ppGameTraceManager = reinterpret_cast<uintptr_t>( FindPattern( CLIENT_DLL , XorStr( "48 8B 0D ? ? ? ? 4C 8D 44 24 ? E8 ? ? ? ? E8" ) ) );
+				// Try alternative pattern
+				ppGameTraceManager = reinterpret_cast<uintptr_t>( FindPattern( CLIENT_DLL , XorStr( "48 8B 0D ? ? ? ? 48 8D 45 ? 48 89 44 24 ? 4C 8D 44 24 ? 4C 8B CF" ) ) );
 				if ( ppGameTraceManager )
 				{
 					g_pGameTraceManager = *GetPtrAddress<CGameTraceManager**>( ppGameTraceManager );
-					DEV_LOG( "[+] GameTraceManager found (fallback): %p\n", g_pGameTraceManager );
+					DEV_LOG( "[+] GameTraceManager found (alt): %p\n", g_pGameTraceManager );
 				}
 				else
 				{
@@ -157,17 +171,41 @@ namespace SDK
 				}
 			}
 
-			// Find TraceShape function directly
-			// Pattern: 48 89 5C 24 ?? 48 89 4C 24 ?? 55 56 41 55
-			auto pTraceShape = FindPattern( CLIENT_DLL , XorStr( "48 89 5C 24 ? 48 89 4C 24 ? 55 56 41 55" ) );
-			if ( pTraceShape )
+			// If TraceShape not found yet, try direct pattern search
+			if ( !Pointers::g_pTraceShape )
 			{
-				Pointers::g_pTraceShape = pTraceShape;
-				DEV_LOG( "[+] TraceShape function found: %p\n", pTraceShape );
-			}
-			else
-			{
-				DEV_LOG( "[error] Failed to find TraceShape pattern\n" );
+				// Try multiple patterns for TraceShape
+				const char* patterns[] = {
+					"48 89 5C 24 ? 48 89 4C 24 ? 55 56 41 55",
+					"48 89 5C 24 ? 48 89 74 24 ? 55 57 41 54",
+					"48 89 5C 24 ? 48 89 6C 24 ? 48 89 74 24 ? 57 41 54 41 55 41 56 41 57 48 83 EC 60",
+					"E8 ? ? ? ? 80 7D ? ? 75 ? F3 0F 10 45"
+				};
+
+				for ( int i = 0; i < 4; i++ )
+				{
+					auto pTraceShape = FindPattern( CLIENT_DLL , XorStr( patterns[i] ) );
+					if ( pTraceShape )
+					{
+						// Pattern 4 is a call, need to resolve it
+						if ( i == 3 )
+						{
+							pTraceShape = GetCallAddress( reinterpret_cast<intptr_t>( pTraceShape ) );
+						}
+						
+						if ( pTraceShape )
+						{
+							Pointers::g_pTraceShape = pTraceShape;
+							DEV_LOG( "[+] TraceShape found via pattern %d: %p\n", i + 1, pTraceShape );
+							break;
+						}
+					}
+				}
+
+				if ( !Pointers::g_pTraceShape )
+				{
+					DEV_LOG( "[error] Failed to find TraceShape - all patterns failed\n" );
+				}
 			}
 		}
 
